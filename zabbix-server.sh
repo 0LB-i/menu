@@ -1,18 +1,33 @@
 #!/bin/bash
 # ─────────────────────────────────────────────────────────────
 # Script para instalar o Zabbix Server com PostgreSQL 16 + TimescaleDB
-# Compatível com AlmaLinux 9 e Rocky Linux 9
+# Compatível com AlmaLinux 9/10 e Rocky Linux 9/10
 # Autor: Gabriel B. Machado
 # ─────────────────────────────────────────────────────────────
 
-# ▶ Detecta distribuição (AlmaLinux ou Rocky)
+# ▶ Detecta distribuição (AlmaLinux ou Rocky) e versão (9 ou 10)
 OS_ID=$(awk -F= '/^ID=/{gsub(/"/, "", $2); print $2}' /etc/os-release)
 if [[ "$OS_ID" != "almalinux" && "$OS_ID" != "rocky" ]]; then
   echo "❌ Distribuição não suportada: $OS_ID"
   exit 1
 fi
 
-echo "➤ Distribuição detectada: $OS_ID"
+EL_MAJOR=$(awk -F= '/^VERSION_ID=/{gsub(/"/, "", $2); split($2, v, "."); print v[1]}' /etc/os-release)
+if [[ "$EL_MAJOR" != "9" && "$EL_MAJOR" != "10" ]]; then
+  echo "❌ Versão não suportada: $OS_ID $EL_MAJOR (suportadas: 9 e 10)"
+  exit 1
+fi
+
+echo "➤ Distribuição detectada: $OS_ID $EL_MAJOR"
+
+# ▶ Versão do TimescaleDB por plataforma
+#   EL9 : 2.26.0 (versão já validada em produção)
+#   EL10: 2.29.2 (o repositório EL10 só tem >= 2.27; 2.29.x é suportada pelo Zabbix 7.0 e 8.0)
+if [[ "$EL_MAJOR" == "10" ]]; then
+  TSDB_VERSION="2.29.2"
+else
+  TSDB_VERSION="2.26.0"
+fi
 
 # ▶ Solicita versão do Zabbix
 read -p "Digite a versão do Zabbix que deseja instalar [padrão: 8.0]: " ZBX_VERSION
@@ -25,12 +40,24 @@ fi
 ZBX_MAJOR=${ZBX_VERSION%%.*}
 
 # ▶ Solicita senha do PostgreSQL (com confirmação; caracteres especiais são permitidos)
+#   Deixando em branco, uma senha forte é gerada automaticamente e exibida na tela.
+ZBX_DB_PASS_GENERATED=0
 while true; do
-  read -r -s -p "Digite a senha para o usuário 'zabbix' no PostgreSQL: " ZBX_DB_PASS
+  read -r -s -p "Digite a senha para o usuário 'zabbix' no PostgreSQL (Enter = gerar automaticamente): " ZBX_DB_PASS
   echo
   if [[ -z "$ZBX_DB_PASS" ]]; then
-    echo "❌ A senha não pode ser vazia."
-    continue
+    ZBX_DB_PASS=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
+    ZBX_DB_PASS_GENERATED=1
+    echo ""
+    echo "════════════════════════════════════════════════════════════"
+    echo "  🔑 Senha gerada para o usuário 'zabbix' do PostgreSQL:"
+    echo ""
+    echo "      $ZBX_DB_PASS"
+    echo ""
+    echo "  Guarde esta senha em local seguro!"
+    echo "════════════════════════════════════════════════════════════"
+    read -r -p "Pressione Enter após salvar a senha para continuar..." _
+    break
   fi
   read -r -s -p "Confirme a senha: " ZBX_DB_PASS_CONFIRM
   echo
@@ -44,19 +71,42 @@ unset ZBX_DB_PASS_CONFIRM
 
 # ▶ Utilitários básicos
 echo "➤ Instalando utilitários básicos..."
-dnf install -y net-snmp net-snmp-utils glibc-langpack-pt whois
+dnf install -y --skip-broken net-snmp net-snmp-utils glibc-langpack-pt whois
 
 # ▶ Adiciona repositório Zabbix de acordo com a distro detectada
+#   O caminho do pacote zabbix-release varia conforme a versão:
+#     novo   (7.4, 8.0+): /zabbix/X.Y/release/<os>/<el>/noarch/
+#     antigo (7.0 LTS)  : /zabbix/X.Y/<os>/<el>/x86_64/
 [[ "$OS_ID" == "almalinux" ]] && ZBX_OS="alma" || ZBX_OS="rocky"
-REPO_URL="https://repo.zabbix.com/zabbix/$ZBX_VERSION/release/$ZBX_OS/9/noarch/zabbix-release-latest-$ZBX_VERSION.el9.noarch.rpm"
-echo "➤ Adicionando repositório Zabbix versão $ZBX_VERSION para $OS_ID..."
-rpm -Uvh "$REPO_URL" || {
+ZBX_RPM="zabbix-release-latest-$ZBX_VERSION.el$EL_MAJOR.noarch.rpm"
+REPO_URL=""
+for candidate in \
+  "https://repo.zabbix.com/zabbix/$ZBX_VERSION/release/$ZBX_OS/$EL_MAJOR/noarch/$ZBX_RPM" \
+  "https://repo.zabbix.com/zabbix/$ZBX_VERSION/$ZBX_OS/$EL_MAJOR/x86_64/$ZBX_RPM"; do
+  if curl -sfI "$candidate" >/dev/null; then
+    REPO_URL="$candidate"
+    break
+  fi
+done
+if [[ -z "$REPO_URL" ]]; then
+  echo "❌ Repositório do Zabbix $ZBX_VERSION não encontrado para $OS_ID $EL_MAJOR."
+  exit 1
+fi
+
+echo "➤ Adicionando repositório Zabbix versão $ZBX_VERSION para $OS_ID $EL_MAJOR..."
+# Remove zabbix-release anterior (outra versão do Zabbix ou de outra versão do EL)
+if rpm -q zabbix-release &>/dev/null; then
+  dnf remove -y zabbix-release
+fi
+dnf install -y "$REPO_URL" || {
   echo "❌ Erro ao adicionar o repositório. Verifique se a versão está correta."
   exit 1
 }
 
-# ▶ PHP: Zabbix 8.0+ exige PHP >= 8.2 (o padrão do EL9 é 8.0)
-if (( ZBX_MAJOR >= 8 )); then
+# ▶ PHP: Zabbix 8.0+ exige PHP >= 8.2
+#   EL9 : padrão é PHP 8.0 → habilita o módulo php:8.3
+#   EL10: não usa módulos; o PHP padrão do AppStream já é 8.3
+if (( ZBX_MAJOR >= 8 )) && [[ "$EL_MAJOR" == "9" ]]; then
   echo "➤ Zabbix $ZBX_VERSION exige PHP >= 8.2 — habilitando módulo PHP 8.3..."
   dnf -y module reset php
   dnf -y module enable php:8.3 || dnf -y module enable php:8.2 || {
@@ -68,12 +118,21 @@ fi
 # ▶ Instalação do Zabbix Server
 echo "➤ Instalando pacotes principais do Zabbix..."
 dnf clean all
+dnf makecache -y
+
+# No EL10 a política SELinux do Zabbix passou a se chamar zabbix-selinux-policy-main
+if [[ -n "$(dnf -q repoquery zabbix-selinux-policy-main 2>/dev/null)" ]]; then
+  ZBX_SELINUX_PKG="zabbix-selinux-policy-main"
+else
+  ZBX_SELINUX_PKG="zabbix-selinux-policy"
+fi
+
 dnf install -y \
   zabbix-server-pgsql \
   zabbix-web-pgsql \
   zabbix-apache-conf \
   zabbix-sql-scripts \
-  zabbix-selinux-policy \
+  "$ZBX_SELINUX_PKG" \
   zabbix-agent2 || {
   echo "❌ Erro ao instalar os pacotes do Zabbix."
   exit 1
@@ -81,11 +140,18 @@ dnf install -y \
 
 # ▶ PostgreSQL 16: repositório e instalação
 echo "➤ Configurando repositório do PostgreSQL 16..."
-dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
-dnf -qy module disable postgresql
+dnf install -y "https://download.postgresql.org/pub/repos/yum/reporpms/EL-${EL_MAJOR}-x86_64/pgdg-redhat-repo-latest.noarch.rpm" || {
+  echo "❌ Erro ao adicionar o repositório do PostgreSQL."
+  exit 1
+}
+# EL10 não usa módulos: só desabilita o módulo postgresql no EL9
+[[ "$EL_MAJOR" == "9" ]] && dnf -qy module disable postgresql
 
 echo "➤ Instalando PostgreSQL 16..."
-dnf install -y postgresql16 postgresql16-server
+dnf install -y postgresql16 postgresql16-server || {
+  echo "❌ Erro ao instalar o PostgreSQL 16."
+  exit 1
+}
 
 echo "➤ Inicializando PostgreSQL 16..."
 /usr/pgsql-16/bin/postgresql-16-setup initdb
@@ -97,10 +163,10 @@ echo "➤ Configurando repositório do TimescaleDB..."
 rm -f /etc/yum.repos.d/timescale_timescaledb.repo
 rm -f /etc/yum.repos.d/timescale_timescaledb-source.repo
 
-cat > /etc/yum.repos.d/timescaledb.repo << 'EOF'
+cat > /etc/yum.repos.d/timescaledb.repo << EOF
 [timescale_timescaledb]
 name=timescale_timescaledb
-baseurl=https://packagecloud.io/timescale/timescaledb/el/9/$basearch
+baseurl=https://packagecloud.io/timescale/timescaledb/el/${EL_MAJOR}/\$basearch
 repo_gpgcheck=1
 gpgcheck=0
 enabled=1
@@ -112,8 +178,6 @@ EOF
 
 rpm --import https://packagecloud.io/timescale/timescaledb/gpgkey
 dnf makecache -y
-
-TSDB_VERSION="2.26.0"
 
 echo "➤ Instalando TimescaleDB $TSDB_VERSION para PostgreSQL 16..."
 dnf install -y timescaledb-2-postgresql-16-$TSDB_VERSION timescaledb-2-loader-postgresql-16-$TSDB_VERSION timescaledb-tools || {
@@ -313,4 +377,9 @@ else
 fi
 
 echo ""
-echo "✅ Instalação concluída: Zabbix $ZBX_VERSION + PostgreSQL 16 + TimescaleDB em $OS_ID!"
+echo "✅ Instalação concluída: Zabbix $ZBX_VERSION + PostgreSQL 16 + TimescaleDB $TSDB_VERSION em $OS_ID $EL_MAJOR!"
+if (( ZBX_DB_PASS_GENERATED )); then
+  echo ""
+  echo "  🔑 Senha (gerada) do usuário 'zabbix' no PostgreSQL: $ZBX_DB_PASS"
+  echo "     (use-a também no assistente web do Zabbix, na etapa do banco de dados)"
+fi
