@@ -31,6 +31,7 @@ menu_scripts() {
             "12" "Corrigir Unbound (fix)" \
             "13" "Instalar Akvorado (for lazy)" \
             "14" "Instalar UniFi OS Server" \
+            "15" "Instalar Grafana (+ plugin Zabbix + MCP)" \
             3>&1 1>&2 2>&3)
         RET=$?
 
@@ -85,6 +86,9 @@ menu_scripts() {
                 ;;
             14)
                 bash <(curl -s https://raw.githubusercontent.com/0LB-i/menu/main/unifi-os-server.sh)
+                ;;
+            15)
+                bash <(curl -s https://raw.githubusercontent.com/0LB-i/menu/main/grafana.sh)
                 ;;
             *)
                 whiptail --msgbox "Opção inválida!" 8 30

@@ -15,12 +15,32 @@ fi
 echo "➤ Distribuição detectada: $OS_ID"
 
 # ▶ Solicita versão do Zabbix
-read -p "Digite a versão do Zabbix que deseja instalar [padrão: 7.0]: " ZBX_VERSION
-ZBX_VERSION=${ZBX_VERSION:-7.0}
+read -p "Digite a versão do Zabbix que deseja instalar [padrão: 8.0]: " ZBX_VERSION
+ZBX_VERSION=${ZBX_VERSION:-8.0}
 
-# ▶ Solicita senha do PostgreSQL
-read -s -p "Digite a senha para o usuário 'zabbix' no PostgreSQL: " ZBX_DB_PASS
-echo
+if [[ ! "$ZBX_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+  echo "❌ Versão inválida: '$ZBX_VERSION' (use o formato X.Y, ex: 8.0)"
+  exit 1
+fi
+ZBX_MAJOR=${ZBX_VERSION%%.*}
+
+# ▶ Solicita senha do PostgreSQL (com confirmação; caracteres especiais são permitidos)
+while true; do
+  read -r -s -p "Digite a senha para o usuário 'zabbix' no PostgreSQL: " ZBX_DB_PASS
+  echo
+  if [[ -z "$ZBX_DB_PASS" ]]; then
+    echo "❌ A senha não pode ser vazia."
+    continue
+  fi
+  read -r -s -p "Confirme a senha: " ZBX_DB_PASS_CONFIRM
+  echo
+  if [[ "$ZBX_DB_PASS" != "$ZBX_DB_PASS_CONFIRM" ]]; then
+    echo "❌ As senhas não conferem. Tente novamente."
+    continue
+  fi
+  break
+done
+unset ZBX_DB_PASS_CONFIRM
 
 # ▶ Utilitários básicos
 echo "➤ Instalando utilitários básicos..."
@@ -35,6 +55,16 @@ rpm -Uvh "$REPO_URL" || {
   exit 1
 }
 
+# ▶ PHP: Zabbix 8.0+ exige PHP >= 8.2 (o padrão do EL9 é 8.0)
+if (( ZBX_MAJOR >= 8 )); then
+  echo "➤ Zabbix $ZBX_VERSION exige PHP >= 8.2 — habilitando módulo PHP 8.3..."
+  dnf -y module reset php
+  dnf -y module enable php:8.3 || dnf -y module enable php:8.2 || {
+    echo "❌ Não foi possível habilitar PHP 8.3/8.2. Atualize o sistema (dnf update) e tente novamente."
+    exit 1
+  }
+fi
+
 # ▶ Instalação do Zabbix Server
 echo "➤ Instalando pacotes principais do Zabbix..."
 dnf clean all
@@ -44,7 +74,10 @@ dnf install -y \
   zabbix-apache-conf \
   zabbix-sql-scripts \
   zabbix-selinux-policy \
-  zabbix-agent2
+  zabbix-agent2 || {
+  echo "❌ Erro ao instalar os pacotes do Zabbix."
+  exit 1
+}
 
 # ▶ PostgreSQL 16: repositório e instalação
 echo "➤ Configurando repositório do PostgreSQL 16..."
@@ -80,11 +113,23 @@ EOF
 rpm --import https://packagecloud.io/timescale/timescaledb/gpgkey
 dnf makecache -y
 
-echo "➤ Instalando TimescaleDB 2.26.0 para PostgreSQL 16..."
-dnf install -y timescaledb-2-postgresql-16-2.26.0 timescaledb-2-loader-postgresql-16-2.26.0 timescaledb-tools
+TSDB_VERSION="2.26.0"
 
-echo "➤ Corrigindo control file do TimescaleDB para versão 2.26.0..."
-sed -i -E "s/^default_version = '[^']*'/default_version = '2.26.0'/" /usr/pgsql-16/share/extension/timescaledb.control
+echo "➤ Instalando TimescaleDB $TSDB_VERSION para PostgreSQL 16..."
+dnf install -y timescaledb-2-postgresql-16-$TSDB_VERSION timescaledb-2-loader-postgresql-16-$TSDB_VERSION timescaledb-tools || {
+  echo "❌ Erro ao instalar o TimescaleDB $TSDB_VERSION."
+  exit 1
+}
+
+echo "➤ Corrigindo control file do TimescaleDB para versão $TSDB_VERSION..."
+sed -i -E "s/^default_version = '[^']*'/default_version = '$TSDB_VERSION'/" /usr/pgsql-16/share/extension/timescaledb.control
+
+# ▶ Trava a versão do TimescaleDB para que um 'dnf update' não instale
+#   uma versão fora da faixa suportada pelo Zabbix
+echo "➤ Travando versão do TimescaleDB ($TSDB_VERSION) com dnf versionlock..."
+dnf install -y python3-dnf-plugin-versionlock
+dnf versionlock add timescaledb-2-postgresql-16 timescaledb-2-loader-postgresql-16 || \
+  echo "⚠️ Não foi possível aplicar o versionlock no TimescaleDB — trave manualmente."
 
 # ▶ Tuning automático do PostgreSQL via timescaledb-tune
 echo "➤ Aplicando tuning do PostgreSQL com timescaledb-tune..."
@@ -96,7 +141,14 @@ until sudo -u postgres /usr/pgsql-16/bin/pg_isready -q; do sleep 1; done
 
 # ▶ Banco de dados
 echo "➤ Criando usuário e banco de dados 'zabbix' no PostgreSQL 16..."
-sudo -u postgres /usr/pgsql-16/bin/psql -c "CREATE USER zabbix WITH PASSWORD '$ZBX_DB_PASS';"
+# Senha enviada via stdin (não aparece no 'ps') com aspas simples escapadas para SQL
+ZBX_DB_PASS_SQL=${ZBX_DB_PASS//\'/\'\'}
+printf "CREATE USER zabbix WITH PASSWORD '%s';\n" "$ZBX_DB_PASS_SQL" \
+  | sudo -u postgres /usr/pgsql-16/bin/psql -v ON_ERROR_STOP=1 -q || {
+  echo "❌ Erro ao criar o usuário 'zabbix' no PostgreSQL."
+  exit 1
+}
+unset ZBX_DB_PASS_SQL
 sudo -u postgres /usr/pgsql-16/bin/psql -c "CREATE DATABASE zabbix OWNER zabbix ENCODING 'UTF8' LC_COLLATE='C' LC_CTYPE='C' TEMPLATE template0;"
 
 # ▶ Habilita extensão TimescaleDB no banco zabbix
@@ -114,22 +166,48 @@ sudo -u zabbix /usr/pgsql-16/bin/psql zabbix < /usr/share/zabbix/sql-scripts/pos
 # ▶ Configuração do Zabbix Server
 ZBX_CONF="/etc/zabbix/zabbix_server.conf"
 
+# Define um parâmetro no arquivo de configuração.
+# O valor é passado ao awk via variável de ambiente, portanto qualquer caractere
+# (/, &, \, ', espaços etc.) é gravado literalmente — seguro para senhas.
 set_zbx_param() {
     local param="$1"
     local value="$2"
     local file="$3"
+    local mode tmp
 
     if grep -qE "^[[:space:]]*${param}=" "$file"; then
-        # Já existe linha ativa: remove duplicadas e atualiza só a primeira
-        sed -i -E "0,/^[[:space:]]*${param}=/{s/^[[:space:]]*${param}=.*/${param}=${value}/;t;};/^[[:space:]]*${param}=/d" "$file"
-        echo "  ✔ ${param} atualizado (linha existente)"
+        mode="active"     # Já existe linha ativa: atualiza a primeira e remove duplicadas
     elif grep -qE "^[[:space:]]*#[[:space:]]*${param}=" "$file"; then
-        # Só existe comentada: descomenta apenas a primeira ocorrência
-        sed -i -E "0,/^[[:space:]]*#[[:space:]]*${param}=/s//${param}=/;s/^${param}=.*/${param}=${value}/" "$file"
-        echo "  ✔ ${param} atualizado (linha comentada ativada)"
+        mode="comment"    # Só existe comentada: ativa apenas a primeira ocorrência
     else
-        echo "${param}=${value}" >> "$file"
+        printf '%s=%s\n' "$param" "$value" >> "$file"
         echo "  ➕ ${param} adicionado (não existia no arquivo)"
+        return
+    fi
+
+    tmp=$(mktemp)
+    ZBX_P="$param" ZBX_V="$value" awk -v mode="$mode" '
+        BEGIN { p = ENVIRON["ZBX_P"]; v = ENVIRON["ZBX_V"]; done = 0 }
+        {
+            t = $0
+            if (mode == "active") {
+                sub(/^[ \t]+/, "", t)
+                if (index(t, p "=") == 1) {
+                    if (!done) { print p "=" v; done = 1 }
+                    next
+                }
+            } else if (!done && sub(/^[ \t]*#[ \t]*/, "", t) && index(t, p "=") == 1) {
+                print p "=" v; done = 1
+                next
+            }
+            print
+        }' "$file" > "$tmp" && cat "$tmp" > "$file"   # cat preserva dono, permissões e contexto SELinux
+    rm -f "$tmp"
+
+    if [[ "$mode" == "active" ]]; then
+        echo "  ✔ ${param} atualizado (linha existente)"
+    else
+        echo "  ✔ ${param} atualizado (linha comentada ativada)"
     fi
 }
 
@@ -155,6 +233,15 @@ set_zbx_param "TrendCacheSize"          "64M"               "$ZBX_CONF"
 set_zbx_param "ValueCacheSize"          "128M"              "$ZBX_CONF"
 set_zbx_param "Timeout"                 "30"                "$ZBX_CONF"
 
+# ▶ Pollers assíncronos (existem a partir do Zabbix 7.0)
+# Cada poller assíncrono processa até MaxConcurrentChecksPerPoller (padrão 1000) checagens simultâneas.
+if (( ZBX_MAJOR >= 7 )); then
+  echo "➤ Ajustando pollers assíncronos (SNMP / Agent / HTTP)..."
+  set_zbx_param "StartSNMPPollers"      "5" "$ZBX_CONF"
+  set_zbx_param "StartAgentPollers"     "3" "$ZBX_CONF"
+  set_zbx_param "StartHTTPAgentPollers" "2" "$ZBX_CONF"
+fi
+
 # ▶ Housekeeper
 echo "➤ Ajustando parâmetros do Housekeeper..."
 set_zbx_param "HousekeepingFrequency" "12"      "$ZBX_CONF"
@@ -171,10 +258,33 @@ systemctl enable zabbix-server zabbix-agent2 httpd php-fpm
 
 # ▶ Manutenção automática do banco
 echo "➤ Configurando manutenção automática do banco de dados..."
+
+# Reindex sem bloquear gravações: REINDEX TABLE CONCURRENTLY apenas nas tabelas comuns.
+# Hypertables do TimescaleDB (history*, trends*, auditlog) ficam de fora: seus chunks são
+# rotacionados/compactados/descartados com o tempo, então o inchaço de índice é limitado,
+# e o REINDEX CONCURRENTLY não é suportado/documentado para hypertables.
+cat <<'EOF' > /usr/local/sbin/zabbix-db-reindex.sh
+#!/bin/bash
+/usr/pgsql-16/bin/psql -X -q -v ON_ERROR_STOP=0 zabbix <<'SQL'
+SELECT format('REINDEX TABLE CONCURRENTLY %I.%I', n.nspname, c.relname)
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public'
+  AND c.relkind = 'r'
+  AND NOT EXISTS (
+    SELECT 1 FROM timescaledb_information.hypertables h
+    WHERE h.hypertable_schema = n.nspname AND h.hypertable_name = c.relname
+  )
+ORDER BY c.relname
+\gexec
+SQL
+EOF
+chmod 755 /usr/local/sbin/zabbix-db-reindex.sh
+
 cat <<'EOF' > /etc/cron.d/zabbix_db_maintenance
 # Otimização automática do banco Zabbix
 30 2 * * 4 postgres /usr/pgsql-16/bin/vacuumdb --analyze zabbix
-30 4 * * 0 postgres /usr/pgsql-16/bin/reindexdb zabbix
+30 4 * * 0 postgres /usr/local/sbin/zabbix-db-reindex.sh >> /var/lib/pgsql/zabbix-db-reindex.log 2>&1
 EOF
 chmod 644 /etc/cron.d/zabbix_db_maintenance
 
